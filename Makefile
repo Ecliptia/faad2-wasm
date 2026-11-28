@@ -49,6 +49,7 @@ build:
 	  -O3 \
 	  -DPACKAGE_VERSION="\"2.11.2\"" \
 	  -s STACK_SIZE=262144 \
+	  -s INITIAL_MEMORY=2097152 \
 	  -s EXPORTED_FUNCTIONS='["_get_faad_capabilities", "_init_decoder", "_decode_frame", "_malloc", "_free"]' \
 	  -s EXPORTED_RUNTIME_METHODS='["ccall", "cwrap", "getValue", "setValue", "writeArrayToMemory", "HEAPU8"]' \
 	  -s MODULARIZE=1 \
