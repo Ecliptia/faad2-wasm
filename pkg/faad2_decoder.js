@@ -1,5 +1,5 @@
-import wasmUrl from './faad2_wasm.wasm?url';
-import Faad2ModuleFactory from './faad2_wasm.mjs';
+import Faad2ModuleFactory from './faad2_wasm.mjs'
+import wasmUrl from './faad2_wasm.wasm?url'
 
 const SAMPLE_RATE = {
   1: 8000,
@@ -10,49 +10,101 @@ const SAMPLE_RATE = {
   6: 48000,
   7: 64000,
   8: 88200,
-  9: 96000,
+  9: 96000
+}
+
+const INPUT_PAD = 64
+const INITIAL_INPUT_CAPACITY = 8192
+
+let sharedRuntimePromise = null
+
+const handleRegistry = new FinalizationRegistry(({ module, handle }) => {
+  if (handle && module?._destroy_decoder) {
+    try {
+      module._destroy_decoder(handle)
+    } catch {}
+  }
+})
+
+function getSharedRuntime() {
+  if (!sharedRuntimePromise) {
+    sharedRuntimePromise = (async () => {
+      const module = await Faad2ModuleFactory({
+        locateFile: (path) => (path.endsWith('.wasm') ? wasmUrl : path)
+      })
+      let inPtr = module._malloc(INITIAL_INPUT_CAPACITY)
+      let inCapacity = INITIAL_INPUT_CAPACITY
+
+      const ensureInputBuffer = (requiredBytes) => {
+        if (requiredBytes <= inCapacity) return inPtr
+        const nextCapacity = Math.max(requiredBytes, inCapacity * 2)
+        const nextPtr = module._malloc(nextCapacity)
+        if (!nextPtr) {
+          throw new Error('Failed to allocate FAAD2 WASM input buffer')
+        }
+        module._free(inPtr)
+        inPtr = nextPtr
+        inCapacity = nextCapacity
+        return inPtr
+      }
+
+      return { module, ensureInputBuffer }
+    })().catch((err) => {
+      sharedRuntimePromise = null
+      throw err
+    })
+  }
+  return sharedRuntimePromise
 }
 
 class FAAD2Decoder {
   constructor({ output, error }) {
+    this.runtime = null
     this.module = null
+    this.handle = 0
     this.initialized = false
     this.output = output
     this.error = error
-    this.inputBuffer = new Uint8Array(0)
+  }
+
+  _releaseHandle() {
+    if (this.handle && this.module?._destroy_decoder) {
+      const handle = this.handle
+      this.handle = 0
+      handleRegistry.unregister(this)
+      this.module._destroy_decoder(handle)
+    }
+    this.initialized = false
   }
 
   async configure({ codec, description }) {
     const asc = new Uint8Array(description)
 
     try {
-      if (!this.module) {
-        this.module = await Faad2ModuleFactory({
-          locateFile: (path) => (path.endsWith('.wasm') ? wasmUrl : path),
-        });
-        console.debug('FAAD2: module loaded')
-        if (this.module._get_faad_capabilities) {
-          console.debug('FAAD2: capabilities', this.module._get_faad_capabilities())
-        }
+      if (!this.runtime) {
+        this.runtime = await getSharedRuntime()
+        this.module = this.runtime.module
       }
 
-      const ascPtr = this.module._malloc(asc.length)
+      this._releaseHandle()
+
+      const ascPtr = this.runtime.ensureInputBuffer(asc.length)
       this.module.HEAPU8.set(asc, ascPtr)
 
-      const result = this.module._init_decoder(ascPtr, asc.length)
-      this.module._free(ascPtr)
-
-      if (result < 0) {
+      const handle = this.module._create_decoder(ascPtr, asc.length)
+      if (!handle) {
         throw new Error('Failed to initialize FAAD2 decoder')
       }
 
+      this.handle = handle
+      handleRegistry.register(this, { module: this.module, handle }, this)
       this.initialized = true
 
       console.debug(
         'FAAD2Decoder: configured',
         codec,
         Array.from(asc)
-          .map(b => `0x${b.toString(16).padStart(2, '0').toUpperCase()}`)
+          .map((b) => `0x${b.toString(16).padStart(2, '0').toUpperCase()}`)
           .join(', ')
       )
     } catch (err) {
@@ -61,11 +113,15 @@ class FAAD2Decoder {
   }
 
   async reset() {
-    console.debug('FAAD2Decoder: reset')
+    this._releaseHandle()
+  }
+
+  close() {
+    this._releaseHandle()
   }
 
   async decode(chunk) {
-    if (!this.module || !this.initialized) {
+    if (!this.runtime || !this.handle || !this.initialized) {
       throw new Error('Decoder not initialized')
     }
 
@@ -73,22 +129,24 @@ class FAAD2Decoder {
     chunk.copyTo(input)
 
     const inputLength = input.length
-    const pad = 64
-    const inPtr = this.module._malloc(inputLength + pad)
+    const inPtr = this.runtime.ensureInputBuffer(inputLength + INPUT_PAD)
     this.module.HEAPU8.set(input, inPtr)
-    this.module.HEAPU8.fill(0, inPtr + inputLength, inPtr + inputLength + pad)
+    this.module.HEAPU8.fill(0, inPtr + inputLength, inPtr + inputLength + INPUT_PAD)
 
-    const maxFrames = 2048 * 2
-    const maxChannels = 2
-    const maxSamples = maxFrames * maxChannels
-    const outputSize = maxSamples * Float32Array.BYTES_PER_ELEMENT
-    const outPtr = this.module._malloc(outputSize)
-
-    const packed = this.module._decode_frame(inPtr, input.length, outPtr, outputSize)
-    this.module._free(inPtr)
+    const packed = this.module._decode_frame_handle(
+      this.handle,
+      inPtr,
+      inputLength,
+      0,
+      0
+    )
 
     if (packed <= 0) {
-      this.module._free(outPtr)
+      return
+    }
+
+    const outPtr = this.module._get_last_decoded_ptr()
+    if (!outPtr) {
       return
     }
 
@@ -110,8 +168,6 @@ class FAAD2Decoder {
       right[i] = raw[i * 2 + 1]
     }
 
-    this.module._free(outPtr)
-
     const audioData = new AudioData({
       format: 'f32-planar',
       sampleRate: samplerate,
@@ -119,7 +175,7 @@ class FAAD2Decoder {
       numberOfChannels: 2,
       timestamp: chunk.timestamp,
       data: buffer,
-      transfer: [buffer],
+      transfer: [buffer]
     })
 
     this.output(audioData)

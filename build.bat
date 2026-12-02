@@ -99,11 +99,13 @@ emcc ^
   libfaad/sbr_fbt.c libfaad/sbr_hfadj.c libfaad/sbr_hfgen.c libfaad/sbr_huff.c libfaad/sbr_qmf.c ^
   libfaad/sbr_syntax.c libfaad/sbr_tf_grid.c libfaad/specrec.c libfaad/syntax.c libfaad/tns.c ^
   -I. -Ilibfaad -Iinclude ^
-  -O3 ^
+  -O3 -msimd128 -flto ^
   -DPACKAGE_VERSION=\"2.11.2\" ^
-  -s STACK_SIZE=262144 ^
-  -s EXPORTED_FUNCTIONS="[\"_get_faad_capabilities\",\"_init_decoder\",\"_decode_frame\",\"_malloc\",\"_free\"]" ^
-  -s EXPORTED_RUNTIME_METHODS="[\"ccall\",\"cwrap\",\"getValue\",\"setValue\",\"writeArrayToMemory\",\"HEAPU8\"]" ^
+  -s STACK_SIZE=65536 ^
+  -s INITIAL_MEMORY=1048576 ^
+  -s MALLOC=emmalloc ^
+  -s EXPORTED_FUNCTIONS="[\"_get_faad_capabilities\",\"_get_last_decoded_ptr\",\"_create_decoder\",\"_decode_frame_handle\",\"_destroy_decoder\",\"_init_decoder\",\"_decode_frame\",\"_malloc\",\"_free\"]" ^
+  -s EXPORTED_RUNTIME_METHODS="[\"HEAPU8\"]" ^
   -s MODULARIZE=1 ^
   -s EXPORT_NAME="Faad2Module" ^
   -s ALLOW_MEMORY_GROWTH=1 ^
@@ -133,11 +135,13 @@ emcc ^
   libfaad/sbr_fbt.c libfaad/sbr_hfadj.c libfaad/sbr_hfgen.c libfaad/sbr_huff.c libfaad/sbr_qmf.c ^
   libfaad/sbr_syntax.c libfaad/sbr_tf_grid.c libfaad/specrec.c libfaad/syntax.c libfaad/tns.c ^
   -I. -Ilibfaad -Iinclude ^
-  -O3 ^
+  -O3 -msimd128 -flto ^
   -DPACKAGE_VERSION=\"2.11.2\" ^
-  -s STACK_SIZE=262144 ^
-  -s EXPORTED_FUNCTIONS="[\"_get_faad_capabilities\",\"_init_decoder\",\"_decode_frame\",\"_malloc\",\"_free\"]" ^
-  -s EXPORTED_RUNTIME_METHODS="[\"ccall\",\"cwrap\",\"getValue\",\"setValue\",\"writeArrayToMemory\",\"HEAPU8\"]" ^
+  -s STACK_SIZE=65536 ^
+  -s INITIAL_MEMORY=1048576 ^
+  -s MALLOC=emmalloc ^
+  -s EXPORTED_FUNCTIONS="[\"_get_faad_capabilities\",\"_get_last_decoded_ptr\",\"_create_decoder\",\"_decode_frame_handle\",\"_destroy_decoder\",\"_init_decoder\",\"_decode_frame\",\"_malloc\",\"_free\"]" ^
+  -s EXPORTED_RUNTIME_METHODS="[\"HEAPU8\"]" ^
   -s MODULARIZE=1 ^
   -s EXPORT_NAME="Faad2Module" ^
   -s ALLOW_MEMORY_GROWTH=1 ^

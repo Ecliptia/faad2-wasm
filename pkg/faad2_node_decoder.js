@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -22,12 +22,62 @@ const SAMPLE_RATE = {
   6: 48000,
   7: 64000,
   8: 88200,
-  9: 96000,
+  9: 96000
+}
+
+const INPUT_PAD = 64
+const INITIAL_INPUT_CAPACITY = 8192
+
+let sharedRuntimePromise = null
+
+const handleRegistry = new FinalizationRegistry(({ module, handle }) => {
+  if (handle && module?._destroy_decoder) {
+    try {
+      module._destroy_decoder(handle)
+    } catch {}
+  }
+})
+
+function getSharedRuntime() {
+  if (!sharedRuntimePromise) {
+    sharedRuntimePromise = (async () => {
+      const wasmPath = join(__dirname, 'faad2_wasm.wasm')
+      const wasmBinary = await readFile(wasmPath)
+      const module = await Faad2ModuleFactory({ wasmBinary })
+
+      let inPtr = module._malloc(INITIAL_INPUT_CAPACITY)
+      let inCapacity = INITIAL_INPUT_CAPACITY
+
+      const ensureInputBuffer = (requiredBytes) => {
+        if (requiredBytes <= inCapacity) return inPtr
+        const nextCapacity = Math.max(requiredBytes, inCapacity * 2)
+        const nextPtr = module._malloc(nextCapacity)
+        if (!nextPtr) {
+          throw new Error('Failed to allocate FAAD2 WASM input buffer')
+        }
+        module._free(inPtr)
+        inPtr = nextPtr
+        inCapacity = nextCapacity
+        return inPtr
+      }
+
+      return {
+        module,
+        ensureInputBuffer
+      }
+    })().catch((err) => {
+      sharedRuntimePromise = null
+      throw err
+    })
+  }
+  return sharedRuntimePromise
 }
 
 class FAAD2NodeDecoder {
   constructor() {
+    this.runtime = null
     this.module = null
+    this.handle = 0
     this.initialized = false
     this.sampleRate = 0
     this.channels = 0
@@ -35,13 +85,10 @@ class FAAD2NodeDecoder {
   }
 
   async _init() {
-    if (!this.module) {
-      const wasmPath = join(__dirname, 'faad2_wasm.wasm')
-      const wasmBinary = await readFile(wasmPath)
-      
-      this.module = await Faad2ModuleFactory({
-        wasmBinary,
-      })
+    if (!this.runtime) {
+      const runtime = await getSharedRuntime()
+      this.runtime = runtime
+      this.module = runtime.module
     }
   }
 
@@ -51,29 +98,25 @@ class FAAD2NodeDecoder {
    * @returns {Buffer} - Extracted AudioSpecificConfig
    */
   _extractASC(aacData) {
-    // Check for ADTS header (syncword 0xFFF)
     if (aacData.length >= 7) {
       const syncword = (aacData[0] << 4) | (aacData[1] >> 4)
-      if (syncword === 0xFFF) {
-        // ADTS frame detected - extract ASC from header
+      if (syncword === 0xfff) {
         const profile = ((aacData[2] >> 6) & 0x03) + 1
-        const sampleRateIndex = (aacData[2] >> 2) & 0x0F
-        const channelConfig = ((aacData[2] & 0x01) << 2) | ((aacData[3] >> 6) & 0x03)
-        
-        // Build ASC (2 bytes)
+        const sampleRateIndex = (aacData[2] >> 2) & 0x0f
+        const channelConfig =
+          ((aacData[2] & 0x01) << 2) | ((aacData[3] >> 6) & 0x03)
+
         const asc = Buffer.alloc(2)
         asc[0] = (profile << 3) | (sampleRateIndex >> 1)
         asc[1] = ((sampleRateIndex & 0x01) << 7) | (channelConfig << 3)
-        
         return asc
       }
     }
-    
-    // If not ADTS, assume first bytes are ASC
+
     if (aacData.length >= 2) {
-      return aacData.slice(0, 2)
+      return aacData.subarray(0, 2)
     }
-    
+
     throw new Error('Unable to extract AudioSpecificConfig')
   }
 
@@ -85,13 +128,23 @@ class FAAD2NodeDecoder {
   _stripADTS(aacData) {
     if (aacData.length >= 7) {
       const syncword = (aacData[0] << 4) | (aacData[1] >> 4)
-      if (syncword === 0xFFF) {
-        const protectionAbsent = (aacData[1] & 0x01)
+      if (syncword === 0xfff) {
+        const protectionAbsent = aacData[1] & 0x01
         const headerSize = protectionAbsent ? 7 : 9
-        return aacData.slice(headerSize)
+        return aacData.subarray(headerSize)
       }
     }
     return aacData
+  }
+
+  _releaseHandle() {
+    if (this.handle && this.module?._destroy_decoder) {
+      const handle = this.handle
+      this.handle = 0
+      handleRegistry.unregister(this)
+      this.module._destroy_decoder(handle)
+    }
+    this.initialized = false
   }
 
   /**
@@ -101,59 +154,53 @@ class FAAD2NodeDecoder {
    */
   async configure(ascOrFirstFrame, autoDetect = true) {
     await this.ready
-    
-    let asc
-    if (autoDetect && ascOrFirstFrame.length > 2) {
-      // Try to extract ASC automatically
-      asc = this._extractASC(ascOrFirstFrame)
-    } else {
-      // Use provided ASC directly
-      asc = ascOrFirstFrame
-    }
 
-    const ascPtr = this.module._malloc(asc.length)
+    this._releaseHandle()
+
+    const asc =
+      autoDetect && ascOrFirstFrame.length > 2
+        ? this._extractASC(ascOrFirstFrame)
+        : ascOrFirstFrame
+
+    const ascPtr = this.runtime.ensureInputBuffer(asc.length)
     this.module.HEAPU8.set(asc, ascPtr)
 
-    const result = this.module._init_decoder(ascPtr, asc.length)
-    this.module._free(ascPtr)
-
-    if (result < 0) {
+    const handle = this.module._create_decoder(ascPtr, asc.length)
+    if (!handle) {
       throw new Error('Failed to initialize FAAD2 decoder')
     }
 
+    this.handle = handle
+    handleRegistry.register(this, { module: this.module, handle }, this)
     this.initialized = true
   }
 
-  /**
-   * Decode AAC frame
-   * @param {Buffer} frameData - AAC frame (with or without ADTS header)
-   * @returns {Object} - { pcm: Float32Array, sampleRate: number, channels: number, samplesPerChannel: number }
-   */
-  decode(frameData) {
-    if (!this.module || !this.initialized) {
+  _decodeRaw(frameData) {
+    if (!this.runtime || !this.handle || !this.initialized) {
       throw new Error('Decoder not initialized. Call configure() first.')
     }
 
-    // Remove ADTS header if present
     const rawAAC = this._stripADTS(frameData)
-
     const inputLength = rawAAC.length
-    const pad = 64
-    const inPtr = this.module._malloc(inputLength + pad)
+    const inPtr = this.runtime.ensureInputBuffer(inputLength + INPUT_PAD)
+
     this.module.HEAPU8.set(rawAAC, inPtr)
-    this.module.HEAPU8.fill(0, inPtr + inputLength, inPtr + inputLength + pad)
+    this.module.HEAPU8.fill(0, inPtr + inputLength, inPtr + inputLength + INPUT_PAD)
 
-    const maxFrames = 2048 * 2
-    const maxChannels = 2
-    const maxSamples = maxFrames * maxChannels
-    const outputSize = maxSamples * Float32Array.BYTES_PER_ELEMENT
-    const outPtr = this.module._malloc(outputSize)
-
-    const packed = this.module._decode_frame(inPtr, rawAAC.length, outPtr, outputSize)
-    this.module._free(inPtr)
+    const packed = this.module._decode_frame_handle(
+      this.handle,
+      inPtr,
+      inputLength,
+      0,
+      0
+    )
 
     if (packed <= 0) {
-      this.module._free(outPtr)
+      return null
+    }
+
+    const outPtr = this.module._get_last_decoded_ptr()
+    if (!outPtr) {
       return null
     }
 
@@ -165,18 +212,28 @@ class FAAD2NodeDecoder {
     this.sampleRate = samplerate
     this.channels = numChannels
 
-    const numFrames = samples / numChannels
-
-    // Return interleaved Float32 PCM
-    const pcm = new Float32Array(this.module.HEAPU8.buffer, outPtr, samples).slice()
-    
-    this.module._free(outPtr)
-
     return {
-      pcm,
+      view: new Float32Array(this.module.HEAPU8.buffer, outPtr, samples),
       sampleRate: samplerate,
       channels: numChannels,
-      samplesPerChannel: numFrames,
+      samplesPerChannel: samples / numChannels
+    }
+  }
+
+  /**
+   * Decode AAC frame
+   * @param {Buffer} frameData - AAC frame (with or without ADTS header)
+   * @returns {Object} - { pcm: Float32Array, sampleRate: number, channels: number, samplesPerChannel: number }
+   */
+  decode(frameData) {
+    const raw = this._decodeRaw(frameData)
+    if (!raw) return null
+
+    return {
+      pcm: raw.view.slice(),
+      sampleRate: raw.sampleRate,
+      channels: raw.channels,
+      samplesPerChannel: raw.samplesPerChannel
     }
   }
 
@@ -186,19 +243,21 @@ class FAAD2NodeDecoder {
    * @returns {Object} - { pcm: Int16Array, sampleRate: number, channels: number, samplesPerChannel: number }
    */
   decodeInt16(frameData) {
-    const result = this.decode(frameData)
-    if (!result) return null
+    const raw = this._decodeRaw(frameData)
+    if (!raw) return null
 
-    const pcmInt16 = new Int16Array(result.pcm.length)
-    for (let i = 0; i < result.pcm.length; i++) {
-      pcmInt16[i] = Math.max(-1, Math.min(1, result.pcm[i])) * 32767
+    const { view } = raw
+    const pcmInt16 = new Int16Array(view.length)
+    for (let i = 0; i < view.length; i++) {
+      const s = view[i]
+      pcmInt16[i] = (s < -1 ? -1 : s > 1 ? 1 : s) * 32767
     }
 
     return {
       pcm: pcmInt16,
-      sampleRate: result.sampleRate,
-      channels: result.channels,
-      samplesPerChannel: result.samplesPerChannel,
+      sampleRate: raw.sampleRate,
+      channels: raw.channels,
+      samplesPerChannel: raw.samplesPerChannel
     }
   }
 
@@ -208,34 +267,38 @@ class FAAD2NodeDecoder {
    * @returns {Object} - { channelData: Float32Array[], sampleRate: number, channels: number }
    */
   decodePlanar(frameData) {
-    const result = this.decode(frameData)
-    if (!result) return null
+    const raw = this._decodeRaw(frameData)
+    if (!raw) return null
 
+    const { view, channels, samplesPerChannel } = raw
     const channelData = []
-    for (let ch = 0; ch < result.channels; ch++) {
-      const channelSamples = new Float32Array(result.samplesPerChannel)
-      for (let i = 0; i < result.samplesPerChannel; i++) {
-        channelSamples[i] = result.pcm[i * result.channels + ch]
+    for (let ch = 0; ch < channels; ch++) {
+      const channelSamples = new Float32Array(samplesPerChannel)
+      for (let i = 0; i < samplesPerChannel; i++) {
+        channelSamples[i] = view[i * channels + ch]
       }
       channelData.push(channelSamples)
     }
 
     return {
       channelData,
-      sampleRate: result.sampleRate,
-      channels: result.channels,
+      sampleRate: raw.sampleRate,
+      channels
     }
   }
 
   reset() {
-    this.initialized = false
+    this._releaseHandle()
     this.sampleRate = 0
     this.channels = 0
   }
 
+  free() {
+    this.reset()
+  }
+
   destroy() {
     this.reset()
-    // Note: WASM module doesn't require manual destruction
   }
 }
 
